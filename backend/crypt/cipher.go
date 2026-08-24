@@ -251,6 +251,25 @@ func (c *Cipher) Key(password, salt string) (err error) {
 	return err
 }
 
+// SetRawKey sets the cipher keys directly from a pre-derived raw key, bypassing
+// password-based scrypt derivation. Useful for HSM/KMS integration where the
+// caller derives keys externally (e.g. via HKDF from an HSM-unwrapped secret).
+//
+// key must be at least 80 bytes: dataKey(32) + nameKey(32) + nameTweak(16).
+// This is an additive option — the default password path is unchanged.
+func (c *Cipher) SetRawKey(key []byte) error {
+	const keySize = len(c.dataKey) + len(c.nameKey) + len(c.nameTweak)
+	if len(key) < keySize {
+		return fmt.Errorf("crypt: raw key too short: need %d bytes, got %d", keySize, len(key))
+	}
+	copy(c.dataKey[:], key[0:32])
+	copy(c.nameKey[:], key[32:64])
+	copy(c.nameTweak[:], key[64:80])
+	var err error
+	c.block, err = aes.NewCipher(c.nameKey[:])
+	return err
+}
+
 // getBlock gets a block from the pool of size blockSize
 func (c *Cipher) getBlock() *[blockSize]byte {
 	return c.buffers.Get().(*[blockSize]byte)

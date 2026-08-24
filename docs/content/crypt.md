@@ -508,6 +508,24 @@ Properties:
 
 Here are the Advanced options specific to crypt (Encrypt/Decrypt a remote).
 
+#### --crypt-key-raw
+
+Raw pre-derived key (base64, 80 bytes) for HSM/KMS integration.
+
+If set, bypasses password-based scrypt derivation entirely.
+The caller must supply exactly 80 bytes of key material derived externally
+(e.g. HKDF from an HSM-unwrapped secret): dataKey(32) + nameKey(32) + nameTweak(16).
+
+When key_raw is set, password and password2 are ignored.
+This is an advanced option intended for programmatic use by key management tools.
+
+Properties:
+
+- Config:      key_raw
+- Env Var:     RCLONE_CRYPT_KEY_RAW
+- Type:        string
+- Required:    false
+
 #### --crypt-server-side-across-configs
 
 Deprecated: use --server-side-across-configs instead.

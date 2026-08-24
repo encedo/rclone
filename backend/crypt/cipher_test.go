@@ -1640,3 +1640,39 @@ func TestKey(t *testing.T) {
 	assert.Equal(t, [32]byte{}, c.nameKey)
 	assert.Equal(t, [16]byte{}, c.nameTweak)
 }
+
+func TestSetRawKey(t *testing.T) {
+	enc, err := NewNameEncoding("base32")
+	require.NoError(t, err)
+	c, err := newCipher(NameEncryptionStandard, "", "", true, enc)
+	assert.NoError(t, err)
+
+	// A key shorter than dataKey+nameKey+nameTweak is rejected and changes nothing
+	require.Error(t, c.SetRawKey(make([]byte, 79)))
+	assert.Equal(t, [32]byte{}, c.dataKey)
+	assert.Equal(t, [32]byte{}, c.nameKey)
+	assert.Equal(t, [16]byte{}, c.nameTweak)
+
+	// 80 bytes split as dataKey(32) + nameKey(32) + nameTweak(16)
+	raw := make([]byte, 80)
+	for i := range raw {
+		raw[i] = byte(i)
+	}
+	require.NoError(t, c.SetRawKey(raw))
+	assert.Equal(t, raw[0:32], c.dataKey[:])
+	assert.Equal(t, raw[32:64], c.nameKey[:])
+	assert.Equal(t, raw[64:80], c.nameTweak[:])
+
+	// Trailing bytes beyond the first 80 are ignored
+	c2, err := newCipher(NameEncryptionStandard, "", "", true, enc)
+	assert.NoError(t, err)
+	require.NoError(t, c2.SetRawKey(append(raw, 0xff, 0xff, 0xff, 0xff)))
+	assert.Equal(t, c.dataKey, c2.dataKey)
+	assert.Equal(t, c.nameKey, c2.nameKey)
+	assert.Equal(t, c.nameTweak, c2.nameTweak)
+
+	// The name cipher is keyed, so names round-trip
+	dec, err := c.DecryptFileName(c.EncryptFileName("potato"))
+	require.NoError(t, err)
+	assert.Equal(t, "potato", dec)
+}

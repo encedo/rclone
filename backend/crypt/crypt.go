@@ -3,6 +3,7 @@ package crypt
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -77,6 +78,17 @@ NB If filename_encryption is "off" then this option will do nothing.`,
 			Name:       "password2",
 			Help:       "Password or pass phrase for salt.\n\nOptional but recommended.\nShould be different to the previous password.",
 			IsPassword: true,
+		}, {
+			Name: "key_raw",
+			Help: `Raw pre-derived key (base64, 80 bytes) for HSM/KMS integration.
+
+If set, bypasses password-based scrypt derivation entirely.
+The caller must supply exactly 80 bytes of key material derived externally
+(e.g. HKDF from an HSM-unwrapped secret): dataKey(32) + nameKey(32) + nameTweak(16).
+
+When key_raw is set, password and password2 are ignored.
+This is an advanced option intended for programmatic use by key management tools.`,
+			Advanced: true,
 		}, {
 			Name:    "server_side_across_configs",
 			Default: false,
@@ -182,31 +194,51 @@ func newCipherForConfig(opt *Options) (*Cipher, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opt.Password == "" {
-		return nil, errors.New("password not set in config file")
-	}
-	password, err := obscure.Reveal(opt.Password)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decrypt password: %w", err)
-	}
-	var salt string
-	if opt.Password2 != "" {
-		salt, err = obscure.Reveal(opt.Password2)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decrypt password2: %w", err)
-		}
-	}
 	enc, err := NewNameEncoding(opt.FilenameEncoding)
 	if err != nil {
 		return nil, err
 	}
-	cipher, err := newCipher(mode, password, salt, opt.DirectoryNameEncryption, enc)
-	if err != nil {
-		return nil, fmt.Errorf("failed to make cipher: %w", err)
+
+	var c *Cipher
+
+	// key_raw path: bypass scrypt, use pre-derived key material (HSM/KMS integration).
+	if opt.KeyRaw != "" {
+		rawKey, err := base64.StdEncoding.DecodeString(opt.KeyRaw)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode key_raw (must be standard base64): %w", err)
+		}
+		c, err = newCipher(mode, "", "", opt.DirectoryNameEncryption, enc)
+		if err != nil {
+			return nil, fmt.Errorf("failed to make cipher: %w", err)
+		}
+		if err := c.SetRawKey(rawKey); err != nil {
+			return nil, err
+		}
+	} else {
+		// Default path: password-based scrypt key derivation.
+		if opt.Password == "" {
+			return nil, errors.New("password not set in config file")
+		}
+		password, err := obscure.Reveal(opt.Password)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decrypt password: %w", err)
+		}
+		var salt string
+		if opt.Password2 != "" {
+			salt, err = obscure.Reveal(opt.Password2)
+			if err != nil {
+				return nil, fmt.Errorf("failed to decrypt password2: %w", err)
+			}
+		}
+		c, err = newCipher(mode, password, salt, opt.DirectoryNameEncryption, enc)
+		if err != nil {
+			return nil, fmt.Errorf("failed to make cipher: %w", err)
+		}
 	}
-	cipher.setEncryptedSuffix(opt.Suffix)
-	cipher.setPassBadBlocks(opt.PassBadBlocks)
-	return cipher, nil
+
+	c.setEncryptedSuffix(opt.Suffix)
+	c.setPassBadBlocks(opt.PassBadBlocks)
+	return c, nil
 }
 
 // NewCipher constructs a Cipher for the given config
@@ -308,6 +340,7 @@ type Options struct {
 	NoDataEncryption        bool   `config:"no_data_encryption"`
 	Password                string `config:"password"`
 	Password2               string `config:"password2"`
+	KeyRaw                  string `config:"key_raw"`
 	ServerSideAcrossConfigs bool   `config:"server_side_across_configs"`
 	ShowMapping             bool   `config:"show_mapping"`
 	PassBadBlocks           bool   `config:"pass_bad_blocks"`
