@@ -184,6 +184,27 @@ Setting suffix to "none" will result in an empty suffix. This may be useful
 when the path length is critical.`,
 			Default:  ".bin",
 			Advanced: true,
+		}, {
+			Name: "cipher_algo",
+			Help: `Content cipher algorithm for new files.
+
+AES-256-GCM is a hardware-accelerated alternative to the default XSalsa20+Poly1305.
+Existing files are always decrypted correctly regardless of this setting — the
+algorithm is detected automatically from the file magic bytes.
+
+This option affects only newly written files.`,
+			Default: "xchacha20poly1305",
+			Examples: []fs.OptionExample{
+				{
+					Value: "xchacha20poly1305",
+					Help:  "XSalsa20+Poly1305 (default, original rclone cipher)",
+				},
+				{
+					Value: "aes256gcm",
+					Help:  "AES-256-GCM (hardware-accelerated, for use with key_raw)",
+				},
+			},
+			Advanced: true,
 		}},
 	})
 }
@@ -233,6 +254,13 @@ func newCipherForConfig(opt *Options) (*Cipher, error) {
 		c, err = newCipher(mode, password, salt, opt.DirectoryNameEncryption, enc)
 		if err != nil {
 			return nil, fmt.Errorf("failed to make cipher: %w", err)
+		}
+	}
+
+	// Enable AES-256-GCM content cipher if requested.
+	if opt.CipherAlgo == "aes256gcm" {
+		if err := c.enableAESGCM(); err != nil {
+			return nil, fmt.Errorf("failed to enable AES-256-GCM: %w", err)
 		}
 	}
 
@@ -347,6 +375,7 @@ type Options struct {
 	FilenameEncoding        string `config:"filename_encoding"`
 	Suffix                  string `config:"suffix"`
 	StrictNames             bool   `config:"strict_names"`
+	CipherAlgo              string `config:"cipher_algo"`
 }
 
 // Fs represents a wrapped fs.Fs

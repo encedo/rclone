@@ -1139,6 +1139,63 @@ var (
 	}
 )
 
+func TestEncryptDataAESGCM(t *testing.T) {
+	plaintext := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+
+	gcmCipher := func(t *testing.T) *Cipher {
+		c, err := newCipher(NameEncryptionStandard, "", "", true, nil)
+		require.NoError(t, err)
+		require.NoError(t, c.enableAESGCM())
+		c.cryptoRand = newRandomSource(1e8)
+		return c
+	}
+	boxCipher := func(t *testing.T) *Cipher {
+		c, err := newCipher(NameEncryptionStandard, "", "", true, nil)
+		require.NoError(t, err)
+		c.cryptoRand = newRandomSource(1e8)
+		return c
+	}
+	encrypt := func(t *testing.T, c *Cipher, in []byte) []byte {
+		enc, err := c.EncryptData(bytes.NewBuffer(in))
+		require.NoError(t, err)
+		out, err := io.ReadAll(enc)
+		require.NoError(t, err)
+		return out
+	}
+	decrypt := func(t *testing.T, c *Cipher, in []byte) []byte {
+		dec, err := c.DecryptData(io.NopCloser(bytes.NewBuffer(in)))
+		require.NoError(t, err)
+		out, err := io.ReadAll(dec)
+		require.NoError(t, err)
+		return out
+	}
+
+	// An AES-GCM file is marked by its own magic and round-trips
+	gcmFile := encrypt(t, gcmCipher(t), plaintext)
+	assert.Equal(t, fileMagicAESGCMBytes, gcmFile[:fileMagicSize])
+	assert.Equal(t, plaintext, decrypt(t, gcmCipher(t), gcmFile))
+
+	// The two ciphers share key material and nonce, so only the payload differs
+	boxFile := encrypt(t, boxCipher(t), plaintext)
+	assert.Equal(t, fileMagicBytes, boxFile[:fileMagicSize])
+	assert.Equal(t, gcmFile[fileMagicSize:fileHeaderSize], boxFile[fileMagicSize:fileHeaderSize])
+	assert.NotEqual(t, gcmFile[fileHeaderSize:], boxFile[fileHeaderSize:])
+	assert.Len(t, gcmFile, len(boxFile))
+
+	// The algorithm comes from the file, not the config: each cipher reads both
+	assert.Equal(t, plaintext, decrypt(t, boxCipher(t), gcmFile))
+	assert.Equal(t, plaintext, decrypt(t, gcmCipher(t), boxFile))
+
+	// A corrupted AES-GCM block fails to authenticate
+	corrupt := make([]byte, len(gcmFile))
+	copy(corrupt, gcmFile)
+	corrupt[len(corrupt)-1] ^= 0x1
+	dec, err := gcmCipher(t).DecryptData(io.NopCloser(bytes.NewBuffer(corrupt)))
+	require.NoError(t, err)
+	_, err = io.ReadAll(dec)
+	assert.Equal(t, ErrorEncryptedBadBlock, err)
+}
+
 func TestEncryptData(t *testing.T) {
 	for _, test := range []struct {
 		in       []byte
@@ -1249,15 +1306,19 @@ func TestNewDecrypter(t *testing.T) {
 	assert.Equal(t, 1, cd.closed)
 
 	// bad magic
+	//
+	// Flip bit 0x2 rather than 0x1: the AES-GCM magic differs from the
+	// XSalsa20 one by the low bit of the last byte, so flipping 0x1 there
+	// would produce a magic newDecrypter is meant to accept.
 	file0copy := make([]byte, len(file0))
 	copy(file0copy, file0)
 	for i := range fileMagic {
-		file0copy[i] ^= 0x1
+		file0copy[i] ^= 0x2
 		cd := newCloseDetector(bytes.NewBuffer(file0copy))
 		fh, err := c.newDecrypter(cd)
 		assert.Nil(t, fh)
 		assert.EqualError(t, err, ErrorEncryptedBadMagic.Error())
-		file0copy[i] ^= 0x1
+		file0copy[i] ^= 0x2
 		assert.Equal(t, 1, cd.closed)
 	}
 }

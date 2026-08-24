@@ -651,6 +651,28 @@ Properties:
 - Type:        string
 - Default:     ".bin"
 
+#### --crypt-cipher-algo
+
+Content cipher algorithm for new files.
+
+AES-256-GCM is a hardware-accelerated alternative to the default XSalsa20+Poly1305.
+Existing files are always decrypted correctly regardless of this setting — the
+algorithm is detected automatically from the file magic bytes.
+
+This option affects only newly written files.
+
+Properties:
+
+- Config:      cipher_algo
+- Env Var:     RCLONE_CRYPT_CIPHER_ALGO
+- Type:        string
+- Default:     "xchacha20poly1305"
+- Examples:
+  - "xchacha20poly1305"
+    - XSalsa20+Poly1305 (default, original rclone cipher)
+  - "aes256gcm"
+    - AES-256-GCM (hardware-accelerated, for use with key_raw)
+
 #### --crypt-description
 
 Description of the remote.

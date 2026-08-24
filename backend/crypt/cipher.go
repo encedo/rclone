@@ -32,12 +32,14 @@ import (
 const (
 	nameCipherBlockSize = aes.BlockSize
 	fileMagic           = "RCLONE\x00\x00"
+	fileMagicAESGCM     = "RCLONE\x00\x01" // AES-256-GCM content cipher variant
 	fileMagicSize       = len(fileMagic)
 	fileNonceSize       = 24
 	fileHeaderSize      = fileMagicSize + fileNonceSize
-	blockHeaderSize     = secretbox.Overhead
+	blockHeaderSize     = secretbox.Overhead // 16B; AES-GCM tag is also 16B — same overhead
 	blockDataSize       = 64 * 1024
 	blockSize           = blockHeaderSize + blockDataSize
+	gcmNonceSize        = 12 // standard AES-GCM nonce size; use nonce[:12] from 24B file nonce
 )
 
 // Errors returned by cipher
@@ -62,7 +64,8 @@ var (
 
 // Global variables
 var (
-	fileMagicBytes = []byte(fileMagic)
+	fileMagicBytes       = []byte(fileMagic)
+	fileMagicAESGCMBytes = []byte(fileMagicAESGCM)
 )
 
 // ReadSeekCloser is the interface of the read handles
@@ -170,10 +173,12 @@ func NewNameEncoding(s string) (enc fileNameEncoding, err error) {
 
 // Cipher defines an encoding and decoding cipher for the crypt backend
 type Cipher struct {
-	dataKey         [32]byte                  // Key for secretbox
+	dataKey         [32]byte                  // Key for secretbox / AES-GCM
 	nameKey         [32]byte                  // 16,24 or 32 bytes
 	nameTweak       [nameCipherBlockSize]byte // used to tweak the name crypto
 	block           gocipher.Block
+	gcm             gocipher.AEAD // non-nil when AES-256-GCM content cipher is active
+	useAESGCM       bool          // true → encrypt new files with AES-256-GCM instead of XSalsa20
 	mode            NameEncryptionMode
 	fileNameEnc     fileNameEncoding
 	buffers         sync.Pool // encrypt/decrypt buffers
@@ -267,6 +272,32 @@ func (c *Cipher) SetRawKey(key []byte) error {
 	copy(c.nameTweak[:], key[64:80])
 	var err error
 	c.block, err = aes.NewCipher(c.nameKey[:])
+	return err
+}
+
+// getGCM returns the AES-256-GCM AEAD instance, creating it lazily from dataKey.
+// Safe to call from decrypt path even when useAESGCM is false (auto-detected from magic).
+func (c *Cipher) getGCM() (gocipher.AEAD, error) {
+	if c.gcm != nil {
+		return c.gcm, nil
+	}
+	block, err := aes.NewCipher(c.dataKey[:])
+	if err != nil {
+		return nil, fmt.Errorf("crypt: AES-GCM: new cipher: %w", err)
+	}
+	gcm, err := gocipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("crypt: AES-GCM: new GCM: %w", err)
+	}
+	c.gcm = gcm
+	return gcm, nil
+}
+
+// enableAESGCM switches this cipher to use AES-256-GCM for content encryption.
+// Must be called after keys are set (SetRawKey or Key).
+func (c *Cipher) enableAESGCM() error {
+	c.useAESGCM = true
+	_, err := c.getGCM()
 	return err
 }
 
@@ -727,8 +758,12 @@ func (c *Cipher) newEncrypter(in io.Reader, nonce *nonce) (*encrypter, error) {
 			return nil, err
 		}
 	}
-	// Copy magic into buffer
-	copy((*fh.buf)[:], fileMagicBytes)
+	// Copy magic into buffer (AES-GCM files use a different magic to distinguish them)
+	if c.useAESGCM {
+		copy((*fh.buf)[:], fileMagicAESGCMBytes)
+	} else {
+		copy((*fh.buf)[:], fileMagicBytes)
+	}
 	// Copy nonce into buffer
 	copy((*fh.buf)[fileMagicSize:], fh.nonce[:])
 	return fh, nil
@@ -753,7 +788,15 @@ func (fh *encrypter) Read(p []byte) (n int, err error) {
 		// possibly err != nil here, but we will process the
 		// data and the next call to ReadFill will return 0, err
 		// Encrypt the block using the nonce
-		secretbox.Seal((*fh.buf)[:0], readBuf[:n], fh.nonce.pointer(), &fh.c.dataKey)
+		if fh.c.useAESGCM {
+			gcm, gerr := fh.c.getGCM()
+			if gerr != nil {
+				return fh.finish(gerr)
+			}
+			gcm.Seal((*fh.buf)[:0], fh.nonce[:gcmNonceSize], readBuf[:n], nil)
+		} else {
+			secretbox.Seal((*fh.buf)[:0], readBuf[:n], fh.nonce.pointer(), &fh.c.dataKey)
+		}
 		fh.bufIndex = 0
 		fh.bufSize = blockHeaderSize + n
 		fh.nonce.increment()
@@ -806,6 +849,7 @@ type decrypter struct {
 	err          error
 	limit        int64 // limit of bytes to read, -1 for unlimited
 	open         OpenRangeSeek
+	useAESGCM    bool // detected from file magic; overrides c.useAESGCM for this file
 }
 
 // newDecrypter creates a new file handle decrypting on the fly
@@ -826,8 +870,10 @@ func (c *Cipher) newDecrypter(rc io.ReadCloser) (*decrypter, error) {
 	} else if err != io.EOF && err != nil {
 		return nil, fh.finishAndClose(err)
 	}
-	// check the magic
-	if !bytes.Equal(readBuf[:fileMagicSize], fileMagicBytes) {
+	// check the magic — accept both XSalsa20 and AES-256-GCM variants
+	if bytes.Equal(readBuf[:fileMagicSize], fileMagicAESGCMBytes) {
+		fh.useAESGCM = true
+	} else if !bytes.Equal(readBuf[:fileMagicSize], fileMagicBytes) {
 		return nil, fh.finishAndClose(ErrorEncryptedBadMagic)
 	}
 	// retrieve the nonce
@@ -896,18 +942,38 @@ func (fh *decrypter) fillBuffer() (err error) {
 		return ErrorEncryptedFileBadHeader
 	}
 	// Decrypt the block using the nonce
-	_, ok := secretbox.Open((*fh.buf)[:0], (*readBuf)[:n], fh.nonce.pointer(), &fh.c.dataKey)
-	if !ok {
-		if err != nil && err != io.EOF {
-			return err // return pending error as it is likely more accurate
+	if fh.useAESGCM {
+		gcm, gerr := fh.c.getGCM()
+		if gerr != nil {
+			return gerr
 		}
-		if !fh.c.passBadBlocks {
-			return ErrorEncryptedBadBlock
+		_, gerr = gcm.Open((*fh.buf)[:0], fh.nonce[:gcmNonceSize], (*readBuf)[:n], nil)
+		if gerr != nil {
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if !fh.c.passBadBlocks {
+				return ErrorEncryptedBadBlock
+			}
+			fs.Errorf(nil, "crypt: ignoring: %v", ErrorEncryptedBadBlock)
+			for i := range (*fh.buf)[:n] {
+				fh.buf[i] = 0
+			}
 		}
-		fs.Errorf(nil, "crypt: ignoring: %v", ErrorEncryptedBadBlock)
-		// Zero out the bad block and continue
-		for i := range (*fh.buf)[:n] {
-			fh.buf[i] = 0
+	} else {
+		_, ok := secretbox.Open((*fh.buf)[:0], (*readBuf)[:n], fh.nonce.pointer(), &fh.c.dataKey)
+		if !ok {
+			if err != nil && err != io.EOF {
+				return err // return pending error as it is likely more accurate
+			}
+			if !fh.c.passBadBlocks {
+				return ErrorEncryptedBadBlock
+			}
+			fs.Errorf(nil, "crypt: ignoring: %v", ErrorEncryptedBadBlock)
+			// Zero out the bad block and continue
+			for i := range (*fh.buf)[:n] {
+				fh.buf[i] = 0
+			}
 		}
 	}
 	fh.bufIndex = 0
