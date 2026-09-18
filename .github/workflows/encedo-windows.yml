@@ -1,0 +1,208 @@
+# The Windows build this fork ships, and the signature on it.
+#
+# Deliberately a file of our own rather than a few steps added to build.yml.
+# build.yml is upstream's, it is merged from upstream on every sync, and it is
+# guarded by `github.repository == 'rclone/rclone'` - so on this fork it does
+# nothing at all unless somebody dispatches it manually. Editing it would mean
+# resolving a conflict in it forever, for a job upstream will never want. This
+# file has no upstream counterpart and so has nothing to conflict with.
+name: Encedo Windows build
+
+# The tag prefix is `encedo-v`, not `v`, and that is the whole point of it.
+# This repository is a fork and it carries upstream's tags - v1.75.0 and a few
+# hundred others - so a `v*` trigger would fire on every tag a `git fetch
+# upstream --tags` brings in, and each one would ask to sign a build that is
+# not ours. `encedo-v*` cannot collide with anything upstream produces.
+on:
+  push:
+    branches: ["encedo/**"]
+    tags: ["encedo-v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: >-
+          Sign the build with the company certificate. The run waits for a
+          reviewer before anything is signed.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.goarch }}
+    # Linux, not Windows. Nothing here needs a Windows host: CGO_ENABLED=0
+    # means the whole Windows build cross-compiles, both architectures, and an
+    # ubuntu runner does it in a fraction of the time and the cost. The one
+    # step that genuinely needs Windows is the signature, and that has its own
+    # job.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goarch: [amd64, arm64]
+
+    steps:
+      - name: Checkout
+        # Full history: the version stamp below counts commits, and a shallow
+        # clone would count them wrong rather than fail.
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '~1.27.0'
+          check-latest: true
+
+      # The same shape as the Makefile's TAG, with `encedo` where upstream puts
+      # `beta`. `rclone version` is how a user finds out what they are running,
+      # and this fork is not stock rclone - it changes what crypt does, so a
+      # build of it must never present itself as an upstream build.
+      - name: Work out the version stamp
+        id: version
+        run: |
+          set -eu
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME#encedo-}"
+          else
+            tag="$(cat VERSION)-encedo.$(git rev-list --count HEAD).$(git rev-parse --short HEAD)"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "building $tag"
+
+      # -tags cmount is what makes `rclone mount` work, and cloud-vault mounts
+      # - so a build without it would start and then fail at the one thing it
+      # is bundled for. On Windows cgofuse reaches WinFsp through its DLL
+      # rather than through cgo, which is why CGO_ENABLED=0 and cmount are not
+      # in conflict here; upstream's own Windows job is built the same way.
+      - name: Build rclone.exe
+        env:
+          GOOS: windows
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+        run: |
+          set -eu
+          go build -v -trimpath \
+            -tags cmount \
+            -ldflags "-s -X github.com/rclone/rclone/fs.Version=${{ steps.version.outputs.tag }}" \
+            -o dist/rclone.exe .
+          ls -l dist/rclone.exe
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: rclone-windows-${{ matrix.goarch }}
+          path: dist/rclone.exe
+
+  sign:
+    name: Sign for Windows
+    needs: build
+    # Spelled out rather than implied: a job with an `if` of its own loses the
+    # default success() check, so the build's result has to be named here or a
+    # red build could be signed.
+    if: >-
+      needs.build.result == 'success' &&
+      (startsWith(github.ref, 'refs/tags/encedo-v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.sign))
+    # The signing action needs a Windows x64 host. It signs the ARM64 binary
+    # from there without trouble - it asks a web service for a signature, it
+    # does not run what it signs.
+    runs-on: windows-latest
+    # The name is part of the credential. The federated credential in Azure
+    # matches the OIDC subject character for character, and the subject is
+    # repo:encedo/rclone:environment:release. Rename this, or the repository,
+    # and every attempt fails at login with AADSTS700213.
+    environment: release
+    permissions:
+      contents: read
+      # The OIDC token. Requested here and nowhere else: nothing in the
+      # repository holds a credential, and no other job could spend one.
+      id-token: write
+
+    steps:
+      # Each architecture into its own directory, because both files are
+      # called rclone.exe.
+      - name: Download the unsigned builds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: rclone-windows-*
+          path: dist
+
+      # Exact versions for the two actions that handle the credential, where
+      # the rest of this file follows a major tag. These are the steps that can
+      # sign something in the company's name; what they run should change when
+      # somebody changes it here, not when a tag moves upstream.
+      #
+      # A client id and no secret is the OIDC flow: the action asks GitHub for
+      # the token and exchanges it. Do not add a secret to this.
+      - name: Sign in to Azure
+        uses: azure/login@v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # The timestamp is not decoration. An Artifact Signing certificate lives
+      # about three days and is renewed daily, so a signature without one stops
+      # verifying within the week; with one it outlives the certificate.
+      - name: Sign the executables
+        uses: Azure/artifact-signing-action@v2.0.0
+        with:
+          endpoint: ${{ vars.TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.TRUSTED_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\dist
+          files-folder-filter: exe
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      # Checked with the tool a Windows machine would use, not with the
+      # action's exit code. signtool verify /pa applies the ordinary
+      # Authenticode policy - the chain has to reach a root the machine trusts
+      # - and /v prints the chain and the timestamp, which makes this run's log
+      # the record of what was signed and by whom.
+      - name: Every signature must verify and carry a timestamp
+        shell: pwsh
+        run: |
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "no signtool.exe in the Windows Kits on this runner" }
+          "using $($signtool.FullName)"
+          $files = @(Get-ChildItem dist -Recurse -Include *.exe)
+          if ($files.Count -ne 2) { throw "expected two executables, found $($files.Count)" }
+          $bad = 0
+          foreach ($f in $files) {
+            $out = & $signtool.FullName verify /pa /v $f.FullName 2>&1 | Out-String
+            $out
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "$($f.FullName): the signature does not verify"; $bad++
+            } elseif ($out -notmatch 'The signature is timestamped') {
+              Write-Error "$($f.FullName): signed but not timestamped"; $bad++
+            }
+          }
+          "$($files.Count) files verified, $bad bad"
+          if ($bad) { exit 1 }
+
+      # After signing, because signing changes the file. Paths are relative to
+      # dist/, so the architecture each checksum belongs to is part of the line.
+      - name: SHA256SUMS
+        shell: bash
+        run: |
+          set -eu
+          cd dist && sha256sum */*.exe | tee SHA256SUMS
+
+      # A name the unsigned uploads cannot be mistaken for, and a longer life
+      # than theirs: this is what a release is made from, and a release is not
+      # always made the same afternoon.
+      - name: Upload the signed build
+        uses: actions/upload-artifact@v4
+        with:
+          name: rclone-windows-signed
+          path: dist/
+          retention-days: 30
