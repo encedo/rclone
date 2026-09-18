@@ -33,12 +33,23 @@ permissions:
 jobs:
   build:
     name: build ${{ matrix.goarch }}
-    # Linux, not Windows. Nothing here needs a Windows host: CGO_ENABLED=0
-    # means the whole Windows build cross-compiles, both architectures, and an
-    # ubuntu runner does it in a fraction of the time and the cost. The one
-    # step that genuinely needs Windows is the signature, and that has its own
-    # job.
-    runs-on: ubuntu-latest
+    # Built on Windows, on the platform it runs on. CGO_ENABLED=0 means this
+    # would cross-compile on an ubuntu runner in a fraction of the time, and an
+    # earlier version of this file did exactly that - but what ships to users
+    # is produced here, and a Windows toolchain on a Windows image is what
+    # upstream's own Windows job uses. The minutes are cheaper than the class
+    # of bug that only appears when the build host and the target differ.
+    #
+    # windows-latest is x64 and builds the ARM64 binary as a cross-arch target,
+    # which is also what upstream does - `-include "^windows/"` on one host
+    # covers every Windows architecture. Without cgo there is nothing an ARM64
+    # host would do differently.
+    runs-on: windows-latest
+    defaults:
+      run:
+        # Git Bash. The version stamp and the build below are shell, and this
+        # keeps them identical to what runs everywhere else in this file.
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -76,9 +87,11 @@ jobs:
 
       # -tags cmount is what makes `rclone mount` work, and cloud-vault mounts
       # - so a build without it would start and then fail at the one thing it
-      # is bundled for. On Windows cgofuse reaches WinFsp through its DLL
-      # rather than through cgo, which is why CGO_ENABLED=0 and cmount are not
-      # in conflict here; upstream's own Windows job is built the same way.
+      # is bundled for. cgofuse reaches WinFsp through its DLL rather than
+      # through cgo, which is why CGO_ENABLED=0 and cmount are not in conflict
+      # here, and why no WinFsp SDK has to be installed on the runner;
+      # upstream's own Windows job is built the same way. WinFsp is needed on
+      # the user's machine at mount time, not here at build time.
       - name: Build rclone.exe
         env:
           GOOS: windows
