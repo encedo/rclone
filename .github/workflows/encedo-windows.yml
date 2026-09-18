@@ -72,13 +72,30 @@ jobs:
       # The same shape as the Makefile's TAG, with `encedo` where upstream puts
       # `beta`. `rclone version` is how a user finds out what they are running,
       # and this fork is not stock rclone - it changes what crypt does, so a
-      # build of it must never present itself as an upstream build.
+      # build of it must never present itself as an upstream build. Hence
+      # `encedo` as the first prerelease identifier in both branches below:
+      # a tag `encedo-v1.76.0-1` becomes `v1.76.0-encedo.1`, not `v1.76.0-1`,
+      # which would be indistinguishable from an upstream release candidate.
+      #
+      # It cannot be an arbitrary string either. `rclone version` parses its own
+      # stamp with semver (cmd/version: `semver.NewVersion(stripV(fs.Version))`)
+      # to compare against the latest release, so anything that is not a
+      # dotted-tri version with an optional prerelease makes the command print
+      # an error instead of a version. Passing the tag through unchanged - as
+      # `encedo-v1.76.0-1` - does exactly that; measured, not assumed.
       - name: Work out the version stamp
         id: version
         run: |
           set -eu
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            tag="${GITHUB_REF_NAME#encedo-}"
+            raw="${GITHUB_REF_NAME#encedo-}"   # encedo-v1.76.0-1 -> v1.76.0-1
+            core="${raw%%-*}"                  #                     v1.76.0
+            rest="${raw#"$core"}"; rest="${rest#-}"
+            if [ -n "$rest" ]; then
+              tag="$core-encedo.$rest"         #                     v1.76.0-encedo.1
+            else
+              tag="$core-encedo"               # encedo-v1.76.0   -> v1.76.0-encedo
+            fi
           else
             tag="$(cat VERSION)-encedo.$(git rev-list --count HEAD).$(git rev-parse --short HEAD)"
           fi
